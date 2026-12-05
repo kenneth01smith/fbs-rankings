@@ -51,7 +51,13 @@ def normalize_id(val) -> str:
         return s
 
 
-def _extract_group_teams(group_node: dict, division_label: str, out: dict, parent_conf: str = "", parent_conf_id: str = ""):
+def _extract_group_teams(
+    group_node: dict,
+    division_label: str,
+    out: dict,
+    parent_conf: str = "",
+    parent_conf_id: str = "",
+):
     """Recursively collect teams from an ESPN conference/division group node."""
     conf_name = group_node.get("shortName") or group_node.get("name") or parent_conf
     conf_id = str(group_node.get("id", "") or parent_conf_id)
@@ -81,7 +87,6 @@ def fetch_division_teams(group_id: int, division_label: str) -> dict:
     """
     teams = {}
 
-    # Primary: conference-grouped teams endpoint
     try:
         resp = requests.get(
             ESPN_TEAMS_BY_CONF_URL,
@@ -105,7 +110,6 @@ def fetch_division_teams(group_id: int, division_label: str) -> dict:
     if teams:
         return teams
 
-    # Fallback: standings endpoint (also grouped by conference)
     resp = requests.get(
         ESPN_STANDINGS_URL,
         params={"group": group_id, "season": SEASON},
@@ -282,23 +286,65 @@ def main():
         weekly_df[col] = teams_df["Initial_Rating"]
     weekly_df["Current_Rating"] = teams_df["Initial_Rating"]
 
-    # 8. Save all 4 tabs back to fbs_games.xlsx
+    # 8. Build FBS_Rankings DataFrame (FBS teams only, sorted by Current_Rating)
+    fbs_rankings_df = (
+        teams_df.loc[
+            teams_df["Division"] == "FBS",
+            ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Initial_Rating"],
+        ]
+        .merge(weekly_df[["Team_ID", "Current_Rating"]], on="Team_ID", how="left")
+        .copy()
+    )
+    fbs_rankings_df["Record"] = (
+        fbs_rankings_df["Wins"].astype(str) + "-" + fbs_rankings_df["Losses"].astype(str)
+    )
+    fbs_rankings_df["Rating_Change"] = (
+        fbs_rankings_df["Current_Rating"] - fbs_rankings_df["Initial_Rating"]
+    )
+    fbs_rankings_df = fbs_rankings_df.sort_values(
+        by=["Current_Rating", "Wins", "Losses", "Team"],
+        ascending=[False, False, True, True],
+    ).reset_index(drop=True)
+
+    fbs_rankings_df.insert(
+        0,
+        "Rank",
+        fbs_rankings_df["Current_Rating"].rank(ascending=False, method="min").astype(int),
+    )
+    fbs_rankings_df = fbs_rankings_df[
+        [
+            "Rank",
+            "Team_ID",
+            "Team",
+            "Conference",
+            "Tier",
+            "Record",
+            "Wins",
+            "Losses",
+            "Initial_Rating",
+            "Current_Rating",
+            "Rating_Change",
+        ]
+    ]
+
+    # 9. Save all 5 tabs back to fbs_games.xlsx
     with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl") as writer:
         games_df.to_excel(writer, sheet_name="Games", index=False)
-        tier_config_df.to_excel(writer, sheet_name="Tier_Config", index=False)
-        teams_df.to_excel(writer, sheet_name="Teams", index=False)
+        fbs_rankings_df.to_excel(writer, sheet_name="FBS_Rankings", index=False)
         weekly_df.to_excel(writer, sheet_name="Weekly_Ratings", index=False)
+        teams_df.to_excel(writer, sheet_name="Teams", index=False)
+        tier_config_df.to_excel(writer, sheet_name="Tier_Config", index=False)
         style_workbook(writer)
 
-    # Summary printout for quick inspection
-    print("\nWorkbook updated successfully:", EXCEL_FILE)
+    print(f"\nWorkbook updated successfully: {EXCEL_FILE}")
+    print(f"FBS_Rankings rows: {len(fbs_rankings_df)}")
     print("\nTeam counts by tier:")
-    print(teams_df["Tier"].value_counts().reindex(["P4+", "G6", "FCS", "Other"], fill_value=0).to_string())
-
-    other_teams = teams_df.loc[teams_df["Tier"] == "Other", ["Team_ID", "Team", "Games_Played"]]
-    if not other_teams.empty:
-        print("\nNon-D1 ('Other') teams detected in Games:")
-        print(other_teams.to_string(index=False))
+    print(
+        teams_df["Tier"]
+        .value_counts()
+        .reindex(["P4+", "G6", "FCS", "Other"], fill_value=0)
+        .to_string()
+    )
 
 
 if __name__ == "__main__":
