@@ -275,7 +275,6 @@ def solve_static_elo(
         z = np.clip(ELO_BETA * (r[idx_i] + h_arr - r[idx_j]), -500.0, 500.0)
         p = 1.0 / (1.0 + np.exp(-z))
 
-        # Gradient of strictly concave log-posterior
         grad = (r0 - r) / k_prior
         diff = w_arr * (s_arr - p)
         np.add.at(grad, idx_i, diff)
@@ -284,7 +283,6 @@ def solve_static_elo(
         if np.max(np.abs(grad)) < tol:
             break
 
-        # Negative Hessian (symmetric positive definite; handles rematches via add.at)
         hess_w = ELO_BETA * w_arr * p * (1.0 - p)
         neg_H = np.diag(np.full(n, 1.0 / k_prior, dtype=float))
         np.add.at(neg_H, (idx_i, idx_i), hess_w)
@@ -294,7 +292,6 @@ def solve_static_elo(
 
         step = np.linalg.solve(neg_H, grad)
 
-        # Backtracking line search for guaranteed monotone convergence
         alpha = 1.0
         while alpha > 1e-6:
             r_new = r + alpha * step
@@ -447,6 +444,60 @@ def main():
     weekly_df["Current_Rating"] = np.round(latest_ratings, 2)
 
     # 8. Build FBS_Rankings DataFrame (FBS teams only, sorted by Current_Rating)
-    fbs_rankings_df = (
-        teams_df.loc[
-            teams_df["Division"] == "FBS",
+    fbs_only = teams_df[teams_df["Division"] == "FBS"].copy()
+    base_cols = ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Initial_Rating"]
+    fbs_rankings_df = fbs_only[base_cols].merge(
+        weekly_df[["Team_ID", "Current_Rating"]], on="Team_ID", how="left"
+    )
+    fbs_rankings_df["Record"] = (
+        fbs_rankings_df["Wins"].astype(str) + "-" + fbs_rankings_df["Losses"].astype(str)
+    )
+    fbs_rankings_df["Rating_Change"] = np.round(
+        fbs_rankings_df["Current_Rating"] - fbs_rankings_df["Initial_Rating"], 2
+    )
+    fbs_rankings_df = fbs_rankings_df.sort_values(
+        by=["Current_Rating", "Wins", "Losses", "Team"],
+        ascending=[False, False, True, True],
+    ).reset_index(drop=True)
+
+    fbs_rankings_df.insert(
+        0,
+        "Rank",
+        fbs_rankings_df["Current_Rating"].rank(ascending=False, method="min").astype(int),
+    )
+    final_cols = [
+        "Rank",
+        "Team_ID",
+        "Team",
+        "Conference",
+        "Tier",
+        "Record",
+        "Wins",
+        "Losses",
+        "Initial_Rating",
+        "Current_Rating",
+        "Rating_Change",
+    ]
+    fbs_rankings_df = fbs_rankings_df[final_cols]
+
+    # 9. Save all 5 tabs back to fbs_games.xlsx
+    with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl") as writer:
+        games_df.to_excel(writer, sheet_name="Games", index=False)
+        fbs_rankings_df.to_excel(writer, sheet_name="FBS_Rankings", index=False)
+        weekly_df.to_excel(writer, sheet_name="Weekly_Ratings", index=False)
+        teams_df.to_excel(writer, sheet_name="Teams", index=False)
+        tier_config_df.to_excel(writer, sheet_name="Tier_Config", index=False)
+        style_workbook(writer)
+
+    print(f"\nWorkbook updated successfully: {EXCEL_FILE}")
+    print(f"Static Elo solved across {len(week_specs)} week snapshots (K_PRIOR={K_PRIOR}, HFA={HFA}).")
+    print("\nTop 10 FBS Teams:")
+    print(
+        fbs_rankings_df.head(10)[
+            ["Rank", "Team", "Conference", "Record", "Current_Rating"]
+        ].to_string(index=False)
+    )
+
+
+if __name__ == "__main__":
+    main()
