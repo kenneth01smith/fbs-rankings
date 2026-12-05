@@ -432,7 +432,103 @@ def style_workbook(writer: pd.ExcelWriter):
             col_letter = get_column_letter(col[0].column)
             max_len = max(len(str(c.value)) if c.value is not None else 0 for c in col)
             ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 42)
+        
+        INT_COLS = {"Rank", "Prev_Rank", "Peak", "Low"}
+        SIGNED_INT_COLS = {"Rank_Change", "Season_Change"}
+        SIGNED_FLOAT_COLS = {"Rating_Change"}
+    
+        SIGNED_INT_FMT = '[Color10]+0;[Red]-0;"-"'
+        SIGNED_FLOAT_FMT = '[Color10]+0.00;[Red]-0.00;"0.00"'  # Change "0.00" to "-" if you prefer dashes
+    
+        is_weekly_rankings = ws.title == "Weekly_Rankings"
 
+    for col_idx, header_cell in enumerate(ws[1], start=1):
+        header = str(header_cell.value or "").strip()
+
+        if header in SIGNED_INT_COLS:
+            num_fmt = SIGNED_INT_FMT
+        elif header in SIGNED_FLOAT_COLS:
+            num_fmt = SIGNED_FLOAT_FMT
+        elif header in INT_COLS or (
+            is_weekly_rankings and header not in ("Team_ID", "Team", "Conference")
+        ):
+            num_fmt = "0"
+        else:
+            continue
+
+        for row_idx in range(2, ws.max_row + 1):
+            c = ws.cell(row=row_idx, column=col_idx)
+            if c.value is not None:
+                c.number_format = num_fmt
+                c.alignment = Alignment(horizontal="center")
+
+def build_weekly_rankings(
+    teams_df: pd.DataFrame,
+    weekly_df: pd.DataFrame,
+    fbs_team_ids,
+    week_cols: list,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build FBS-only Weekly_Rankings and latest week-over-week movement deltas."""
+    id_cols = [c for c in ["Team_ID", "Team", "Conference"] if c in teams_df.columns]
+    fbs_meta = teams_df[teams_df["Team_ID"].isin(fbs_team_ids)][id_cols].copy()
+
+    if not week_cols:
+        empty_movers = pd.DataFrame(
+            columns=["Team_ID", "Rank", "Prev_Rank", "Rank_Change", "Rating_Change"]
+        )
+        return fbs_meta.reset_index(drop=True), empty_movers
+
+    fbs_ratings = fbs_meta.merge(
+        weekly_df[["Team_ID"] + week_cols], on="Team_ID", how="left"
+    )
+
+    weekly_rankings = fbs_meta.copy()
+    for col in week_cols:
+        weekly_rankings[col] = (
+            fbs_ratings[col].rank(ascending=False, method="min").astype("Int64")
+        )
+
+    # Season-long trajectory summary columns
+    weekly_rankings["Peak"] = weekly_rankings[week_cols].min(axis=1).astype("Int64")
+    weekly_rankings["Low"] = weekly_rankings[week_cols].max(axis=1).astype("Int64")
+    if len(week_cols) >= 2:
+        weekly_rankings["Season_Change"] = (
+            weekly_rankings[week_cols[0]] - weekly_rankings[week_cols[-1]]
+        ).astype("Int64")
+    else:
+        weekly_rankings["Season_Change"] = pd.Series(
+            pd.NA, index=weekly_rankings.index, dtype="Int64"
+        )
+
+    # Latest week movement metrics to merge onto FBS_Rankings
+    latest_col = week_cols[-1]
+    movers = pd.DataFrame({"Team_ID": fbs_ratings["Team_ID"]})
+    movers["Rank"] = weekly_rankings[latest_col]
+    if len(week_cols) >= 2:
+        prev_col = week_cols[-2]
+        movers["Prev_Rank"] = weekly_rankings[prev_col]
+        movers["Rank_Change"] = (movers["Prev_Rank"] - movers["Rank"]).astype("Int64")
+        movers["Rating_Change"] = np.round(
+            fbs_ratings[latest_col] - fbs_ratings[prev_col], 2
+        )
+    else:
+        movers["Prev_Rank"] = pd.Series(pd.NA, index=movers.index, dtype="Int64")
+        movers["Rank_Change"] = pd.Series(pd.NA, index=movers.index, dtype="Int64")
+        movers["Rating_Change"] = np.nan
+
+    # Sort Weekly_Rankings to match FBS_Rankings order (Top 25 at the top)
+    weekly_rankings["_sort_rating"] = fbs_ratings[latest_col]
+    sort_cols = [latest_col, "_sort_rating"] + (
+        ["Team"] if "Team" in weekly_rankings.columns else []
+    )
+    sort_asc = [True, False] + ([True] if "Team" in weekly_rankings.columns else [])
+    weekly_rankings = (
+        weekly_rankings.sort_values(sort_cols, ascending=sort_asc)
+        .drop(columns=["_sort_rating"])
+        .reset_index(drop=True)
+    )
+
+    return weekly_rankings, movers
 
 def main():
     # 1. Load existing Games tab
@@ -535,6 +631,21 @@ def main():
 
     # 8. Build FBS_Rankings DataFrame (FBS teams only, sorted by Current_Rating)
     fbs_only = teams_df[teams_df["Division"] == "FBS"].copy()
+    week_cols = [spec[0] for spec in week_specs]
+    weekly_rankings_df, movers_df = build_weekly_rankings(
+        teams_df=teams_df,
+        weekly_df=weekly_df,
+        fbs_team_ids=fbs_only["Team_ID"],
+        week_cols=week_cols,
+    )
+    
+    # Drop any existing Rank column so the merged Rank matches Weekly_Rankings exactly
+    fbs_only = fbs_only.drop(columns=["Rank"], errors="ignore").merge(
+        movers_df, on="Team_ID", how="left"
+    )
+    fbs_only = fbs_only.sort_values(
+        by=["Rank", "Rating"], ascending=[True, False]
+    ).reset_index(drop=True)
     base_cols = ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Team_HFA", "Initial_Rating"]
     fbs_rankings_df = fbs_only[base_cols].merge(
         weekly_df[["Team_ID", "Current_Rating"]], on="Team_ID", how="left"
@@ -557,6 +668,18 @@ def main():
     )
     final_cols = [
         "Rank",
+        "Prev_Rank",
+        "Rank_Change",
+        # ...your existing team/record columns (e.g., "Team_ID", "Team", "Conference", "Wins", "Losses")...
+        "Rating",
+        "Rating_Change",
+        "Team_HFA",
+        # ...any remaining columns...
+    ]
+    final_cols = [
+        "Rank",
+        "Prev_Rank",
+        "Rank_Change",
         "Team_ID",
         "Team",
         "Conference",
@@ -564,6 +687,8 @@ def main():
         "Record",
         "Wins",
         "Losses",
+        "Rating",
+        "Rating_Change",
         "Team_HFA",
         "Initial_Rating",
         "Current_Rating",
@@ -576,6 +701,7 @@ def main():
         games_df.to_excel(writer, sheet_name="Games", index=False)
         fbs_rankings_df.to_excel(writer, sheet_name="FBS_Rankings", index=False)
         weekly_df.to_excel(writer, sheet_name="Weekly_Ratings", index=False)
+        weekly_rankings_df.to_excel(writer, sheet_name="Weekly_Rankings", index=False)
         teams_df.to_excel(writer, sheet_name="Teams", index=False)
         tier_config_df.to_excel(writer, sheet_name="Tier_Config", index=False)
         style_workbook(writer)
