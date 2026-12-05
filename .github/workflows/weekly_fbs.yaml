@@ -2,41 +2,71 @@ name: Update Weekly FBS Scores
 
 on:
   schedule:
-    # Sundays at 14:23 UTC (9:23 AM EST / 10:23 AM EDT)
-    - cron: "23 14 * * 0"
-  workflow_dispatch: # Enables one-click manual runs from the Actions tab
+    # Runs every Monday at 10:00 UTC (6:00 AM EDT / 5:00 AM EST)
+    - cron: "0 10 * * 1"
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Backfill full season instead of current week only"
+        type: boolean
+        required: false
+        default: false
+      season:
+        description: "Season year to backfill (e.g. 2026; leave blank for current season)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  fetch-and-commit:
+  update-scores:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
-          cache: "pip"
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install requests
 
       - name: Fetch FBS scores
-        run: python fetch_scores.py
+        env:
+          BACKFILL: ${{ inputs.backfill || 'false' }}
+          SEASON: ${{ inputs.season || '' }}
+        run: |
+          if [ "$BACKFILL" = "true" ]; then
+            if [ -n "$SEASON" ]; then
+              python fetch_scores.py --backfill --season "$SEASON"
+            else
+              python fetch_scores.py --backfill
+            fi
+          else
+            python fetch_scores.py
+          fi
 
-      - name: Commit updated Excel file
+      - name: Commit and push updated scores
+        env:
+          BACKFILL: ${{ inputs.backfill || 'false' }}
+          SEASON: ${{ inputs.season || '' }}
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add fbs_games.xlsx
-          if ! git diff --cached --quiet; then
-            git commit -m "Update FBS scores ($(date +'%Y-%m-%d'))"
-            git push
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add scores.csv
+          if git diff --staged --quiet; then
+            echo "No new score changes to commit."
           else
-            echo "No new completed games to commit."
+            if [ "$BACKFILL" = "true" ]; then
+              MSG="Backfill FBS scores${SEASON:+ ($SEASON)}"
+            else
+              MSG="Update weekly FBS scores"
+            fi
+            git commit -m "$MSG"
+            git push
           fi
