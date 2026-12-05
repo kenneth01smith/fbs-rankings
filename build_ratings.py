@@ -16,6 +16,7 @@ HFA_SCALE = 80.0         # Elo points added per +1.00 smoothed home vs. non-home
 HFA_PRIOR_GAMES = 3.0    # Shrinkage weight (higher = more conservative in small samples)
 HFA_MIN = 0.0            # Floor so a home game isn't treated as a disadvantage
 HFA_MAX = 110.0          # Cap on maximum team-specific HFA
+HFA_MOV_WEIGHT = 0.5     # Blend weight: 0.0 = record only, 0.5 = 50/50 record & MOV, 1.0 = MOV only
 MOV_NORM_MARGIN = 14.0   # Margin where MOV weight equals 1.0: ln(MOV+1) / ln(14+1)
 
 # Placeholder initial ratings by tier
@@ -204,14 +205,19 @@ def compute_team_hfa(
     prior_games: float = HFA_PRIOR_GAMES,
     hfa_min: float = HFA_MIN,
     hfa_max: float = HFA_MAX,
+    mov_norm: float = MOV_NORM_MARGIN,
+    mov_weight: float = HFA_MOV_WEIGHT,
 ) -> np.ndarray:
-    """Calculate team-specific HFA from each team's home vs. non-home win-rate gap."""
+    """Calculate team-specific HFA from home vs. non-home win rate and log-MOV splits."""
     n = len(team_ids)
     id_to_idx = {tid: idx for idx, tid in enumerate(team_ids)}
+    log_denom = math.log(mov_norm + 1.0)
 
     home_wins = np.zeros(n, dtype=float)
+    home_mov = np.zeros(n, dtype=float)
     home_games = np.zeros(n, dtype=float)
     non_home_wins = np.zeros(n, dtype=float)
+    non_home_mov = np.zeros(n, dtype=float)
     non_home_games = np.zeros(n, dtype=float)
 
     for row in unique_games.itertuples(index=False):
@@ -225,33 +231,50 @@ def compute_team_hfa(
         s_i = 1.0 if pf > pa else (0.0 if pf < pa else 0.5)
         s_j = 1.0 - s_i
 
+        margin = pf - pa
+        signed_mov = (
+            math.copysign(math.log(abs(margin) + 1.0) / log_denom, margin)
+            if margin != 0.0
+            else 0.0
+        )
+
         loc = str(getattr(row, "Location", "")).strip().lower()
         if loc in ("home", "h"):
             home_games[i] += 1.0
             home_wins[i] += s_i
+            home_mov[i] += signed_mov
             non_home_games[j] += 1.0
             non_home_wins[j] += s_j
+            non_home_mov[j] -= signed_mov
         elif loc in ("away", "a"):
             non_home_games[i] += 1.0
             non_home_wins[i] += s_i
+            non_home_mov[i] += signed_mov
             home_games[j] += 1.0
             home_wins[j] += s_j
+            home_mov[j] -= signed_mov
         else:
             non_home_games[i] += 1.0
             non_home_wins[i] += s_i
+            non_home_mov[i] += signed_mov
             non_home_games[j] += 1.0
             non_home_wins[j] += s_j
+            non_home_mov[j] -= signed_mov
 
     team_hfa = np.full(n, hfa_base, dtype=float)
     has_both = (home_games > 0) & (non_home_games > 0)
     if np.any(has_both):
         n_h = home_games[has_both]
         n_nh = non_home_games[has_both]
-        raw_diff = (home_wins[has_both] / n_h) - (non_home_wins[has_both] / n_nh)
+
+        win_diff = (home_wins[has_both] / n_h) - (non_home_wins[has_both] / n_nh)
+        mov_diff = ((home_mov[has_both] / n_h) - (non_home_mov[has_both] / n_nh)) / 2.0
+        combined_diff = (1.0 - mov_weight) * win_diff + mov_weight * mov_diff
+
         eff_n = (2.0 * n_h * n_nh) / (n_h + n_nh)
         shrink = eff_n / (eff_n + prior_games)
         team_hfa[has_both] = np.clip(
-            hfa_base + hfa_scale * raw_diff * shrink, hfa_min, hfa_max
+            hfa_base + hfa_scale * combined_diff * shrink, hfa_min, hfa_max
         )
 
     return team_hfa
@@ -283,7 +306,7 @@ def solve_static_elo(
         unique_games = valid.drop_duplicates(subset=["Game_ID"])
     else:
         unique_games = valid
-    team_hfa = compute_team_hfa(team_ids, unique_games)
+    team_hfa = compute_team_hfa(team_ids, unique_games, mov_norm=mov_norm)
 
     i_list, j_list, h_list, s_list, w_list = [], [], [], [], []
     log_denom = math.log(mov_norm + 1.0)
@@ -560,7 +583,7 @@ def main():
     print(f"\nWorkbook updated successfully: {EXCEL_FILE}")
     print(
         f"Static Elo solved across {len(week_specs)} week snapshots "
-        f"(K_PRIOR={K_PRIOR}, HFA_BASE={HFA_BASE}, HFA_SCALE={HFA_SCALE})."
+        f"(K_PRIOR={K_PRIOR}, HFA_BASE={HFA_BASE}, HFA_SCALE={HFA_SCALE}, HFA_MOV_WEIGHT={HFA_MOV_WEIGHT})."
     )
     print("\nTop 10 FBS Teams:")
     print(
