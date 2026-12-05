@@ -11,7 +11,11 @@ SEASON = datetime.date.today().year
 
 # --- Model Parameters (easy to tune later) ---
 K_PRIOR = 175.0          # Controls freedom to move away from tier Initial_Rating
-HFA = 55.0               # Home-field advantage in Elo points (~2.5-3 pt spread)
+HFA_BASE = 40.0          # HFA when a team's home and non-home records are equal
+HFA_SCALE = 80.0         # Elo points added per +1.00 smoothed home vs. non-home win-rate gap
+HFA_PRIOR_GAMES = 3.0    # Shrinkage weight (higher = more conservative in small samples)
+HFA_MIN = 0.0            # Floor so a home game isn't treated as a disadvantage
+HFA_MAX = 110.0          # Cap on maximum team-specific HFA
 MOV_NORM_MARGIN = 14.0   # Margin where MOV weight equals 1.0: ln(MOV+1) / ln(14+1)
 
 # Placeholder initial ratings by tier
@@ -192,13 +196,71 @@ def build_week_specs(games_df: pd.DataFrame) -> list:
         specs.append((st_int, wk_int, col_name))
     return specs
 
+def compute_team_hfa(
+    team_ids: list,
+    unique_games: pd.DataFrame,
+    hfa_base: float = HFA_BASE,
+    hfa_scale: float = HFA_SCALE,
+    prior_games: float = HFA_PRIOR_GAMES,
+    hfa_min: float = HFA_MIN,
+    hfa_max: float = HFA_MAX,
+) -> np.ndarray:
+    """Calculate team-specific HFA from each team's home vs. non-home win-rate gap."""
+    n = len(team_ids)
+    id_to_idx = {tid: idx for idx, tid in enumerate(team_ids)}
+
+    home_wins = np.zeros(n, dtype=float)
+    home_games = np.zeros(n, dtype=float)
+    non_home_wins = np.zeros(n, dtype=float)
+    non_home_games = np.zeros(n, dtype=float)
+
+    for row in unique_games.itertuples(index=False):
+        i = id_to_idx.get(row.Team_ID)
+        j = id_to_idx.get(row.Opponent_ID)
+        if i is None or j is None or i == j:
+            continue
+
+        pf = float(row.Points_For)
+        pa = float(row.Points_Against)
+        s_i = 1.0 if pf > pa else (0.0 if pf < pa else 0.5)
+        s_j = 1.0 - s_i
+
+        loc = str(getattr(row, "Location", "")).strip().lower()
+        if loc in ("home", "h"):
+            home_games[i] += 1.0
+            home_wins[i] += s_i
+            non_home_games[j] += 1.0
+            non_home_wins[j] += s_j
+        elif loc in ("away", "a"):
+            non_home_games[i] += 1.0
+            non_home_wins[i] += s_i
+            home_games[j] += 1.0
+            home_wins[j] += s_j
+        else:
+            non_home_games[i] += 1.0
+            non_home_wins[i] += s_i
+            non_home_games[j] += 1.0
+            non_home_wins[j] += s_j
+
+    team_hfa = np.full(n, hfa_base, dtype=float)
+    has_both = (home_games > 0) & (non_home_games > 0)
+    if np.any(has_both):
+        n_h = home_games[has_both]
+        n_nh = non_home_games[has_both]
+        raw_diff = (home_wins[has_both] / n_h) - (non_home_wins[has_both] / n_nh)
+        eff_n = (2.0 * n_h * n_nh) / (n_h + n_nh)
+        shrink = eff_n / (eff_n + prior_games)
+        team_hfa[has_both] = np.clip(
+            hfa_base + hfa_scale * raw_diff * shrink, hfa_min, hfa_max
+        )
+
+    return team_hfa
 
 def solve_static_elo(
     team_ids: list,
     initial_ratings: np.ndarray,
     games_subset: pd.DataFrame,
     k_prior: float = K_PRIOR,
-    hfa: float = HFA,
     mov_norm: float = MOV_NORM_MARGIN,
     tol: float = 1e-6,
     max_iter: int = 50,
@@ -221,6 +283,7 @@ def solve_static_elo(
         unique_games = valid.drop_duplicates(subset=["Game_ID"])
     else:
         unique_games = valid
+    team_hfa = compute_team_hfa(team_ids, unique_games)
 
     i_list, j_list, h_list, s_list, w_list = [], [], [], [], []
     log_denom = math.log(mov_norm + 1.0)
@@ -241,9 +304,9 @@ def solve_static_elo(
         s = 1.0 if pf > pa else (0.0 if pf < pa else 0.5)
         loc = str(getattr(row, "Location", "")).strip().lower()
         if loc in ("home", "h"):
-            h = hfa
+            h = team_hfa[i]
         elif loc in ("away", "a"):
-            h = -hfa
+            h = -team_hfa[j]
         else:
             h = 0.0
 
@@ -442,10 +505,14 @@ def main():
         weekly_df[col_name] = np.round(latest_ratings, 2)
 
     weekly_df["Current_Rating"] = np.round(latest_ratings, 2)
+    
+    valid_all = games_df.dropna(subset=["Points_For", "Points_Against"])
+    unique_all = valid_all.drop_duplicates(subset=["Game_ID"]) if "Game_ID" in valid_all.columns else valid_all
+    teams_df["Team_HFA"] = np.round(compute_team_hfa(team_ids, unique_all), 2)
 
     # 8. Build FBS_Rankings DataFrame (FBS teams only, sorted by Current_Rating)
     fbs_only = teams_df[teams_df["Division"] == "FBS"].copy()
-    base_cols = ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Initial_Rating"]
+    base_cols = ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Team_HFA", "Initial_Rating"]
     fbs_rankings_df = fbs_only[base_cols].merge(
         weekly_df[["Team_ID", "Current_Rating"]], on="Team_ID", how="left"
     )
@@ -474,6 +541,7 @@ def main():
         "Record",
         "Wins",
         "Losses",
+        "Team_HFA",
         "Initial_Rating",
         "Current_Rating",
         "Rating_Change",
@@ -490,7 +558,10 @@ def main():
         style_workbook(writer)
 
     print(f"\nWorkbook updated successfully: {EXCEL_FILE}")
-    print(f"Static Elo solved across {len(week_specs)} week snapshots (K_PRIOR={K_PRIOR}, HFA={HFA}).")
+    print(
+        f"Static Elo solved across {len(week_specs)} week snapshots "
+        f"(K_PRIOR={K_PRIOR}, HFA_BASE={HFA_BASE}, HFA_SCALE={HFA_SCALE})."
+    )
     print("\nTop 10 FBS Teams:")
     print(
         fbs_rankings_df.head(10)[
