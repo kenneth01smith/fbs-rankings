@@ -1,11 +1,18 @@
 import datetime
-import requests
+import math
+import numpy as np
 import pandas as pd
-from openpyxl.styles import Font, PatternFill, Alignment
+import requests
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 EXCEL_FILE = "fbs_games.xlsx"
 SEASON = datetime.date.today().year
+
+# --- Model Parameters (easy to tune later) ---
+K_PRIOR = 175.0          # Controls freedom to move away from tier Initial_Rating
+HFA = 55.0               # Home-field advantage in Elo points (~2.5-3 pt spread)
+MOV_NORM_MARGIN = 14.0   # Margin where MOV weight equals 1.0: ln(MOV+1) / ln(14+1)
 
 # Placeholder initial ratings by tier
 TIER_CONFIG = [
@@ -38,6 +45,8 @@ ESPN_STANDINGS_URL = (
     "https://site.api.espn.com/apis/v2/sports/football/"
     "college-football/standings"
 )
+
+ELO_BETA = math.log(10.0) / 400.0
 
 
 def normalize_id(val) -> str:
@@ -156,35 +165,168 @@ def classify_tier(team_row: dict) -> str:
     return "Other"
 
 
-def build_week_columns(games_df: pd.DataFrame) -> list:
-    """Return ordered list of week column labels derived from Games."""
+def build_week_specs(games_df: pd.DataFrame) -> list:
+    """Return ordered list of (season_type, week_num, col_name) from Games."""
     if games_df.empty:
         return []
     pairs = (
         games_df[["Season_Type", "Week"]]
+        .dropna()
         .drop_duplicates()
         .sort_values(["Season_Type", "Week"])
         .itertuples(index=False)
     )
-    cols = []
     post_weeks = sorted(
         games_df.loc[games_df["Season_Type"] == 3, "Week"].dropna().unique()
     )
+    specs = []
     for stype, wk in pairs:
+        st_int = int(stype)
         wk_int = int(wk)
-        if int(stype) == 2:
-            cols.append(f"Week_{wk_int}")
-        elif int(stype) == 3:
-            cols.append("Postseason" if len(post_weeks) == 1 else f"Postseason_{wk_int}")
+        if st_int == 2:
+            col_name = f"Week_{wk_int}"
+        elif st_int == 3:
+            col_name = "Postseason" if len(post_weeks) == 1 else f"Postseason_{wk_int}"
         else:
-            cols.append(f"Type{int(stype)}_W{wk_int}")
-    return cols
+            col_name = f"Type{st_int}_W{wk_int}"
+        specs.append((st_int, wk_int, col_name))
+    return specs
+
+
+def solve_static_elo(
+    team_ids: list,
+    initial_ratings: np.ndarray,
+    games_subset: pd.DataFrame,
+    k_prior: float = K_PRIOR,
+    hfa: float = HFA,
+    mov_norm: float = MOV_NORM_MARGIN,
+    tol: float = 1e-6,
+    max_iter: int = 50,
+) -> np.ndarray:
+    """
+    Solve Whole-Season Static Elo via MAP Bradley-Terry estimation with
+    Option 1 logarithmic MOV weights:
+      R_i = R_{i,0} + k_prior * sum_g w_g * (S_g - E_ij)
+      w_g = ln(|MOV| + 1) / ln(mov_norm + 1)
+    Order-invariant: every game in games_subset receives identical calendar weight.
+    """
+    n = len(team_ids)
+    r0 = initial_ratings.astype(float).copy()
+    if games_subset.empty:
+        return r0
+
+    id_to_idx = {tid: idx for idx, tid in enumerate(team_ids)}
+    valid = games_subset.dropna(subset=["Points_For", "Points_Against"])
+    if "Game_ID" in valid.columns:
+        unique_games = valid.drop_duplicates(subset=["Game_ID"])
+    else:
+        unique_games = valid
+
+    i_list, j_list, h_list, s_list, w_list = [], [], [], [], []
+    log_denom = math.log(mov_norm + 1.0)
+
+    for row in unique_games.itertuples(index=False):
+        i = id_to_idx.get(row.Team_ID)
+        j = id_to_idx.get(row.Opponent_ID)
+        if i is None or j is None or i == j:
+            continue
+
+        pf = float(row.Points_For)
+        pa = float(row.Points_Against)
+        mov = abs(pf - pa)
+        w = math.log(mov + 1.0) / log_denom
+        if w == 0.0:
+            continue
+
+        s = 1.0 if pf > pa else (0.0 if pf < pa else 0.5)
+        loc = str(getattr(row, "Location", "")).strip().lower()
+        if loc in ("home", "h"):
+            h = hfa
+        elif loc in ("away", "a"):
+            h = -hfa
+        else:
+            h = 0.0
+
+        i_list.append(i)
+        j_list.append(j)
+        h_list.append(h)
+        s_list.append(s)
+        w_list.append(w)
+
+    if not i_list:
+        return r0
+
+    idx_i = np.array(i_list, dtype=int)
+    idx_j = np.array(j_list, dtype=int)
+    h_arr = np.array(h_list, dtype=float)
+    s_arr = np.array(s_list, dtype=float)
+    w_arr = np.array(w_list, dtype=float)
+
+    def objective(r: np.ndarray) -> float:
+        prior_term = -0.5 / k_prior * np.sum((r - r0) ** 2)
+        z = ELO_BETA * (r[idx_i] + h_arr - r[idx_j])
+        ll_term = np.sum(w_arr * (s_arr * z - np.logaddexp(0.0, z))) / ELO_BETA
+        return float(prior_term + ll_term)
+
+    r = r0.copy()
+    obj = objective(r)
+
+    for _ in range(max_iter):
+        z = np.clip(ELO_BETA * (r[idx_i] + h_arr - r[idx_j]), -500.0, 500.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+
+        # Gradient of strictly concave log-posterior
+        grad = (r0 - r) / k_prior
+        diff = w_arr * (s_arr - p)
+        np.add.at(grad, idx_i, diff)
+        np.add.at(grad, idx_j, -diff)
+
+        if np.max(np.abs(grad)) < tol:
+            break
+
+        # Negative Hessian (symmetric positive definite; handles rematches via add.at)
+        hess_w = ELO_BETA * w_arr * p * (1.0 - p)
+        neg_H = np.diag(np.full(n, 1.0 / k_prior, dtype=float))
+        np.add.at(neg_H, (idx_i, idx_i), hess_w)
+        np.add.at(neg_H, (idx_j, idx_j), hess_w)
+        np.add.at(neg_H, (idx_i, idx_j), -hess_w)
+        np.add.at(neg_H, (idx_j, idx_i), -hess_w)
+
+        step = np.linalg.solve(neg_H, grad)
+
+        # Backtracking line search for guaranteed monotone convergence
+        alpha = 1.0
+        while alpha > 1e-6:
+            r_new = r + alpha * step
+            obj_new = objective(r_new)
+            if obj_new >= obj - 1e-12:
+                r = r_new
+                obj = obj_new
+                break
+            alpha *= 0.5
+
+        if np.max(np.abs(alpha * step)) < tol:
+            break
+
+    return r
 
 
 def style_workbook(writer: pd.ExcelWriter):
-    """Apply clean header styling, freeze panes, auto-filters, and column widths."""
+    """Apply clean header styling, number formatting, freeze panes, and widths."""
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True)
+
+    rating_sheet_names = {"FBS_Rankings", "Weekly_Ratings"}
+    non_rating_cols = {
+        "Rank",
+        "Team_ID",
+        "Team",
+        "Conference",
+        "Tier",
+        "Record",
+        "Wins",
+        "Losses",
+    }
 
     for ws in writer.book.worksheets:
         ws.freeze_panes = "A2"
@@ -194,6 +336,14 @@ def style_workbook(writer: pd.ExcelWriter):
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        if ws.title in rating_sheet_names:
+            for col in ws.iter_cols(min_row=2):
+                header_val = ws.cell(row=1, column=col[0].column).value
+                if header_val not in non_rating_cols:
+                    for cell in col:
+                        if isinstance(cell.value, (int, float)):
+                            cell.number_format = "0.00"
 
         for col in ws.columns:
             col_letter = get_column_letter(col[0].column)
@@ -278,74 +428,25 @@ def main():
         TIER_CONFIG, columns=["Tier", "Description", "Initial_Rating"]
     )
 
-    # 7. Build Weekly_Ratings DataFrame (placeholder initial ratings for every week)
-    week_cols = build_week_columns(games_df)
+    # 7. Solve Whole-Season Static Elo cumulatively for each week snapshot
+    team_ids = teams_df["Team_ID"].tolist()
+    initial_ratings = teams_df["Initial_Rating"].to_numpy(dtype=float)
+    week_specs = build_week_specs(games_df)
+
     weekly_df = teams_df[["Team_ID", "Team", "Conference", "Tier"]].copy()
-    weekly_df["Preseason"] = teams_df["Initial_Rating"]
-    for col in week_cols:
-        weekly_df[col] = teams_df["Initial_Rating"]
-    weekly_df["Current_Rating"] = teams_df["Initial_Rating"]
+    weekly_df["Preseason"] = np.round(initial_ratings, 2)
+
+    latest_ratings = initial_ratings.copy()
+    for stype, wk, col_name in week_specs:
+        mask = (games_df["Season_Type"] < stype) | (
+            (games_df["Season_Type"] == stype) & (games_df["Week"] <= wk)
+        )
+        latest_ratings = solve_static_elo(team_ids, initial_ratings, games_df.loc[mask])
+        weekly_df[col_name] = np.round(latest_ratings, 2)
+
+    weekly_df["Current_Rating"] = np.round(latest_ratings, 2)
 
     # 8. Build FBS_Rankings DataFrame (FBS teams only, sorted by Current_Rating)
     fbs_rankings_df = (
         teams_df.loc[
             teams_df["Division"] == "FBS",
-            ["Team_ID", "Team", "Conference", "Tier", "Wins", "Losses", "Initial_Rating"],
-        ]
-        .merge(weekly_df[["Team_ID", "Current_Rating"]], on="Team_ID", how="left")
-        .copy()
-    )
-    fbs_rankings_df["Record"] = (
-        fbs_rankings_df["Wins"].astype(str) + "-" + fbs_rankings_df["Losses"].astype(str)
-    )
-    fbs_rankings_df["Rating_Change"] = (
-        fbs_rankings_df["Current_Rating"] - fbs_rankings_df["Initial_Rating"]
-    )
-    fbs_rankings_df = fbs_rankings_df.sort_values(
-        by=["Current_Rating", "Wins", "Losses", "Team"],
-        ascending=[False, False, True, True],
-    ).reset_index(drop=True)
-
-    fbs_rankings_df.insert(
-        0,
-        "Rank",
-        fbs_rankings_df["Current_Rating"].rank(ascending=False, method="min").astype(int),
-    )
-    fbs_rankings_df = fbs_rankings_df[
-        [
-            "Rank",
-            "Team_ID",
-            "Team",
-            "Conference",
-            "Tier",
-            "Record",
-            "Wins",
-            "Losses",
-            "Initial_Rating",
-            "Current_Rating",
-            "Rating_Change",
-        ]
-    ]
-
-    # 9. Save all 5 tabs back to fbs_games.xlsx
-    with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl") as writer:
-        games_df.to_excel(writer, sheet_name="Games", index=False)
-        fbs_rankings_df.to_excel(writer, sheet_name="FBS_Rankings", index=False)
-        weekly_df.to_excel(writer, sheet_name="Weekly_Ratings", index=False)
-        teams_df.to_excel(writer, sheet_name="Teams", index=False)
-        tier_config_df.to_excel(writer, sheet_name="Tier_Config", index=False)
-        style_workbook(writer)
-
-    print(f"\nWorkbook updated successfully: {EXCEL_FILE}")
-    print(f"FBS_Rankings rows: {len(fbs_rankings_df)}")
-    print("\nTeam counts by tier:")
-    print(
-        teams_df["Tier"]
-        .value_counts()
-        .reindex(["P4+", "G6", "FCS", "Other"], fill_value=0)
-        .to_string()
-    )
-
-
-if __name__ == "__main__":
-    main()
