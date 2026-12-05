@@ -35,9 +35,9 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt pandas
 
-      - name: Fetch FBS scores
+      - name: Fetch FBS scores and build ratings workbook
         env:
           BACKFILL: ${{ inputs.backfill || 'false' }}
           SEASON: ${{ inputs.season || '' }}
@@ -51,6 +51,7 @@ jobs:
           else
             python fetch_scores.py
           fi
+          python build_ratings.py
 
       - name: Commit updated Excel file
         run: |
@@ -58,8 +59,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add fbs_games.xlsx
           if ! git diff --cached --quiet; then
-            git commit -m "Update FBS scores ($(date +'%Y-%m-%d'))"
+            git commit -m "Update FBS scores and ratings ($(date +'%Y-%m-%d'))"
             git push
           else
-            echo "No new completed games to commit."
+            echo "No new changes to commit."
           fi
